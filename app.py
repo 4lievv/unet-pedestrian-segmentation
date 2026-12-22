@@ -8,6 +8,7 @@ from PIL import Image
 IMG_SIZE = 128
 WEIGHTS_PATH = "unet_weights_f16.npz"
 SAMPLE_DIR = "sample_images"
+OVERLAY_COLOR = (255, 0, 0)
 
 TEST_METRICS = {
     "Mean Dice (per image)": "0.6786 ± 0.1550",
@@ -18,7 +19,7 @@ TEST_METRICS = {
     "Test images": "27 (of 170 total, 70/15/15 split)",
 }
 
-st.set_page_config(page_title="U-Net Pedestrian Segmentation", page_icon="🧍", layout="centered")
+st.set_page_config(page_title="U-Net Pedestrian Segmentation", page_icon="🧍", layout="wide")
 
 
 def conv_block(x, filters):
@@ -78,8 +79,7 @@ def preprocess(image: Image.Image) -> np.ndarray:
 
 def predict_mask(model, image: Image.Image) -> np.ndarray:
     x = preprocess(image)
-    prob = model.predict(x, verbose=0)[0, ..., 0]
-    return prob
+    return model.predict(x, verbose=0)[0, ..., 0]
 
 
 def dice_iou(y_true, y_pred, threshold=0.5, eps=1e-7):
@@ -93,16 +93,24 @@ def dice_iou(y_true, y_pred, threshold=0.5, eps=1e-7):
     return dice, iou
 
 
-def mask_to_display(prob: np.ndarray, threshold: float) -> Image.Image:
-    binary = (prob >= threshold).astype(np.uint8) * 255
-    return Image.fromarray(binary)
+def mask_image(mask01: np.ndarray) -> Image.Image:
+    return Image.fromarray((mask01 * 255).astype(np.uint8))
+
+
+def make_overlay(base_rgb_uint8: np.ndarray, mask01: np.ndarray, alpha=0.5, color=OVERLAY_COLOR) -> Image.Image:
+    mask_bool = mask01.astype(bool)
+    color_layer = np.zeros_like(base_rgb_uint8)
+    color_layer[..., 0], color_layer[..., 1], color_layer[..., 2] = color
+    blended = (base_rgb_uint8.astype(np.float32) * (1 - alpha) + color_layer.astype(np.float32) * alpha)
+    out = np.where(mask_bool[..., None], blended, base_rgb_uint8).astype(np.uint8)
+    return Image.fromarray(out)
 
 
 st.title("🧍 U-Net Pedestrian Segmentation")
 st.caption(
     "Binary semantic segmentation (pedestrian vs. background) with a compact U-Net "
     "(encoder-decoder with skip connections), trained from scratch on the Penn-Fudan "
-    "Pedestrian dataset."
+    "Pedestrian dataset. The model runs in this app's own backend (not in your browser)."
 )
 
 with st.sidebar:
@@ -122,46 +130,66 @@ with st.sidebar:
 
 model = load_model()
 
+sample_names = sorted({f.rsplit(".", 1)[0] for f in os.listdir(SAMPLE_DIR) if not f.endswith("_mask.png")})
+
+if "selected_sample" not in st.session_state:
+    st.session_state.selected_sample = sample_names[0]
+
+st.subheader("1. Choose a sample test image")
+thumb_cols = st.columns(len(sample_names))
+for col, name in zip(thumb_cols, sample_names):
+    with col:
+        st.image(os.path.join(SAMPLE_DIR, f"{name}.png"), use_container_width=True)
+        is_selected = st.session_state.selected_sample == name
+        if st.button("Selected ✓" if is_selected else "Select", key=f"btn_{name}", type="primary" if is_selected else "secondary"):
+            st.session_state.selected_sample = name
+            st.rerun()
+
+st.subheader("2. Or upload your own image")
+col_u1, col_u2 = st.columns(2)
+with col_u1:
+    uploaded_image = st.file_uploader("Street image", type=["jpg", "jpeg", "png"], key="own_image")
+with col_u2:
+    uploaded_mask = st.file_uploader("Ground-truth mask (optional)", type=["jpg", "jpeg", "png"], key="own_mask")
+
 threshold = st.slider("Prediction threshold", 0.0, 1.0, 0.5, 0.05)
 
-sample_names = sorted({f.split(".")[0] for f in os.listdir(SAMPLE_DIR) if not f.endswith("_mask.png")})
-options = ["Upload my own image"] + [f"Sample: {n}" for n in sample_names]
-choice = st.selectbox("Choose an image to segment", options)
-
-if choice == "Upload my own image":
-    uploaded = st.file_uploader("Upload a street photo with a pedestrian", type=["jpg", "jpeg", "png"])
-    if uploaded is not None:
-        image = Image.open(uploaded)
-        gt_mask = None
-    else:
-        image = None
-        gt_mask = None
+if uploaded_image is not None:
+    image = Image.open(uploaded_image)
+    gt_mask = None
+    if uploaded_mask is not None:
+        gt_mask = np.array(
+            Image.open(uploaded_mask).convert("L").resize((IMG_SIZE, IMG_SIZE), Image.NEAREST), dtype=np.float32
+        ) / 255.0
+        gt_mask = (gt_mask > 0.5).astype(np.float32)
 else:
-    name = choice.replace("Sample: ", "")
+    name = st.session_state.selected_sample
     image = Image.open(os.path.join(SAMPLE_DIR, f"{name}.png"))
-    gt_path = os.path.join(SAMPLE_DIR, f"{name}_mask.png")
-    gt_mask = np.array(Image.open(gt_path).resize((IMG_SIZE, IMG_SIZE), Image.NEAREST), dtype=np.float32) / 255.0
+    gt_mask = np.array(
+        Image.open(os.path.join(SAMPLE_DIR, f"{name}_mask.png")).resize((IMG_SIZE, IMG_SIZE), Image.NEAREST),
+        dtype=np.float32,
+    ) / 255.0
+    gt_mask = (gt_mask > 0.5).astype(np.float32)
 
-if image is not None:
-    prob = predict_mask(model, image)
-    pred_display = mask_to_display(prob, threshold)
+prob = predict_mask(model, image)
+pred_binary = (prob >= threshold).astype(np.float32)
+base_rgb = np.array(image.convert("RGB").resize((IMG_SIZE, IMG_SIZE), Image.BILINEAR), dtype=np.uint8)
+overlay_img = make_overlay(base_rgb, pred_binary)
+pedestrian_area_pct = pred_binary.mean() * 100
 
-    if gt_mask is not None:
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            st.image(image.resize((IMG_SIZE, IMG_SIZE)), caption="Original (resized to 128×128)", use_container_width=True)
-        with col2:
-            st.image((gt_mask * 255).astype(np.uint8), caption="Ground-truth mask", use_container_width=True)
-        with col3:
-            st.image(pred_display, caption="Predicted mask", use_container_width=True)
-        d, j = dice_iou(gt_mask, prob, threshold=threshold)
-        st.success(f"This sample — Dice: {d:.3f}  |  IoU: {j:.3f}")
-    else:
-        col1, col2 = st.columns(2)
-        with col1:
-            st.image(image.resize((IMG_SIZE, IMG_SIZE)), caption="Original (resized to 128×128)", use_container_width=True)
-        with col2:
-            st.image(pred_display, caption="Predicted mask", use_container_width=True)
-        st.info("No ground truth available for uploaded images — only the prediction is shown.")
+if gt_mask is not None:
+    d, j = dice_iou(gt_mask, prob, threshold=threshold)
+    st.info(f"Pedestrian area: {pedestrian_area_pct:.1f}%  |  Dice: {d:.3f}  |  IoU: {j:.3f}")
 else:
-    st.info("Pick a sample image above, or upload your own street photo with a pedestrian.")
+    st.info(f"Pedestrian area: {pedestrian_area_pct:.1f}%  |  No ground-truth mask, so Dice and IoU are not calculated.")
+
+cols = st.columns(4) if gt_mask is not None else st.columns(3)
+
+cols[0].image(base_rgb, caption="Original image", use_container_width=True)
+if gt_mask is not None:
+    cols[1].image(mask_image(gt_mask), caption="Ground truth", use_container_width=True)
+    cols[2].image(mask_image(pred_binary), caption="U-Net prediction", use_container_width=True)
+    cols[3].image(overlay_img, caption="Overlay", use_container_width=True)
+else:
+    cols[1].image(mask_image(pred_binary), caption="U-Net prediction", use_container_width=True)
+    cols[2].image(overlay_img, caption="Overlay", use_container_width=True)
